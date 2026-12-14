@@ -1786,6 +1786,16 @@ export class BaileysStartupService extends ChannelStartupService {
           }
         }
 
+        if (status[update.status] === 'DELIVERY_ACK' && key.fromMe && !isJidGroup(key.remoteJid)) {
+          if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
+            this.chatwootService.eventWhatsapp(
+              'messages.delivered',
+              { instanceName: this.instance.name, instanceId: this.instanceId },
+              { key: key },
+            );
+          }
+        }
+
         if (key.remoteJid !== 'status@broadcast' && key.id !== undefined) {
           let pollUpdates: any;
 

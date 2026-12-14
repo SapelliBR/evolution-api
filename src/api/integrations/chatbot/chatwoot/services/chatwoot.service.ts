@@ -2645,6 +2645,28 @@ export class ChatwootService {
         return;
       }
 
+      if (event === 'messages.delivered') {
+        if (!body?.key?.id) {
+          return;
+        }
+
+        const message = await this.getMessageByKeyId(instance, body.key.id);
+
+        if (!message?.chatwootMessageId || !message?.chatwootConversationId) {
+          return;
+        }
+
+        // API inboxes accept status updates; Chatwoot only moves the status forward (sent → delivered → read).
+        await chatwootRequest(this.getClientCwConfig(), {
+          method: 'PATCH',
+          url:
+            `/api/v1/accounts/${this.provider.accountId}/conversations/${message.chatwootConversationId}` +
+            `/messages/${message.chatwootMessageId}`,
+          body: { status: 'delivered' },
+        });
+        return;
+      }
+
       if (event === 'messages.read') {
         if (!body?.key?.id || !body?.key?.remoteJid) {
           this.logger.warn('message id not found');
