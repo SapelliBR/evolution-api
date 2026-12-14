@@ -441,42 +441,47 @@ export class ChatwootService {
       return null;
     }
 
-    // Direct search by query (q) - most common way to search by identifier/email/phone
-    const contact = (await (client as any).get('contacts/search', {
-      params: {
+    // Search is broad: accept only an exact identifier match.
+    try {
+      const result = await client.contacts.search({
+        accountId: this.provider.accountId,
         q: identifier,
         sort: 'name',
-      },
-    })) as any;
+      });
 
-    if (contact && contact.data && contact.data.payload && contact.data.payload.length > 0) {
-      return contact.data.payload[0];
+      const exactMatch = result?.payload?.find(
+        (contact) => (contact as any).identifier === identifier,
+      );
+
+      if (exactMatch) {
+        return exactMatch;
+      }
+    } catch (error) {
+      this.logger.warn(`Contact search failed for identifier ${identifier}: ${error}`);
     }
 
-    // Fallback for older API versions or different response structures
-    if (contact && contact.payload && contact.payload.length > 0) {
-      return contact.payload[0];
-    }
+    // Use the exact attribute filter even when search fails or returns no exact match.
+    try {
+      const filtered = await client.contacts.filter({
+        accountId: this.provider.accountId,
+        payload: [
+          {
+            attribute_key: 'identifier',
+            filter_operator: 'equal_to',
+            values: [identifier],
+          },
+        ],
+      });
 
-    // Try search by attribute
-    const contactByAttr = (await (client as any).post('contacts/filter', {
-      payload: [
-        {
-          attribute_key: 'identifier',
-          filter_operator: 'equal_to',
-          values: [identifier],
-          query_operator: null,
-        },
-      ],
-    })) as any;
+      const exactMatch = filtered?.find(
+        (contact) => (contact as any).identifier === identifier,
+      );
 
-    if (contactByAttr && contactByAttr.payload && contactByAttr.payload.length > 0) {
-      return contactByAttr.payload[0];
-    }
-
-    // Check inside data property if using axios interceptors wrapper
-    if (contactByAttr && contactByAttr.data && contactByAttr.data.payload && contactByAttr.data.payload.length > 0) {
-      return contactByAttr.data.payload[0];
+      if (exactMatch) {
+        return exactMatch;
+      }
+    } catch (error) {
+      this.logger.warn(`Exact contact filter failed for identifier ${identifier}: ${error}`);
     }
 
     return null;
@@ -516,7 +521,7 @@ export class ChatwootService {
       });
     }
 
-    if (!contact && contact?.payload?.length === 0) {
+    if (!contact?.payload || contact.payload.length === 0) {
       this.logger.warn('contact not found');
       return null;
     }
@@ -529,6 +534,11 @@ export class ChatwootService {
   }
 
   private async mergeContacts(baseId: number, mergeId: number) {
+    if (baseId === mergeId) {
+      this.logger.warn(`Skipping self-merge for contact ID ${baseId}`);
+      return null;
+    }
+
     try {
       const contact = await chatwootRequest(this.getClientCwConfig(), {
         method: 'POST',
@@ -568,7 +578,6 @@ export class ChatwootService {
     const phoneNumbers = this.getNumbers(query);
     const searchableFields = this.getSearchableFields();
 
-    // eslint-disable-next-line prettier/prettier
     if (contacts.length === 2 && this.getClientCwConfig().mergeBrazilContacts && query.startsWith('+55')) {
       const contact = this.mergeBrazilianContacts(contacts);
       if (contact) {
@@ -671,29 +680,7 @@ export class ChatwootService {
     if (!client) return null;
 
     try {
-      // Processa atualização de contatos já criados @lid
-      if (phoneNumber && remoteJid && !isGroup) {
-        const contact = await this.findContact(instance, phoneNumber.split('@')[0]);
-        if (contact && contact.identifier !== remoteJid) {
-          this.logger.verbose(
-            `Identifier needs update: (contact.identifier: ${contact.identifier}, phoneNumber: ${phoneNumber}, body.key.remoteJidAlt: ${remoteJid}`,
-          );
-          const updateContact = await this.updateContact(instance, contact.id, {
-            identifier: phoneNumber,
-            phone_number: `+${phoneNumber.split('@')[0]}`,
-          });
-
-          if (updateContact === null) {
-            const baseContact = await this.findContact(instance, phoneNumber.split('@')[0]);
-            if (baseContact) {
-              await this.mergeContacts(baseContact.id, contact.id);
-              this.logger.verbose(
-                `Merge contacts: (${baseContact.id}) ${baseContact.phone_number} and (${contact.id}) ${contact.phone_number}`,
-              );
-            }
-          }
-        }
-      }
+      // Não atualizar automaticamente identifier/telefone nem mesclar contatos durante a criação da conversa. O Chatwoot pode ter contatos distintos com o mesmo telefone; uma atualização pode falhar com HTTP 422. A busca e a criação da conversa prosseguem com o contato encontrado.
       this.logger.verbose(`--- Start createConversation ---`);
       this.logger.verbose(`Instance: ${JSON.stringify(instance)}`);
 
@@ -813,11 +800,21 @@ export class ChatwootService {
             this.logger.verbose(`Picture needs update: ${pictureNeedsUpdate}`);
             this.logger.verbose(`Name needs update: ${nameNeedsUpdate}`);
             if (pictureNeedsUpdate || nameNeedsUpdate) {
-              contact = await this.updateContact(instance, contact.id, {
+              const contactIdBeforeUpdate = contact.id;
+
+              await this.updateContact(instance, contactIdBeforeUpdate, {
                 ...(nameNeedsUpdate && { name: nameContact }),
                 ...(waProfilePictureFile === '' && { avatar: null }),
                 ...(pictureNeedsUpdate && { avatar_url: picture_url?.profilePictureUrl }),
               });
+
+              // Keep the previously found contact if the update fails.
+              if (!contact) {
+                this.logger.warn(
+                  `Chatwoot contact ${contactIdBeforeUpdate} unavailable after update; aborting conversation creation`,
+                );
+                return null;
+              }
             }
           }
         } else {
@@ -858,14 +855,22 @@ export class ChatwootService {
             this.logger.verbose(
               `Found conversation in reopenConversation mode: ID: ${inboxConversation.id} - Name: ${inboxConversation.meta.sender.name} - Identifier: ${inboxConversation.meta.sender.identifier}`,
             );
-            if (inboxConversation && this.provider.conversationPending && inboxConversation.status !== 'open') {
+            if (inboxConversation && inboxConversation.status !== 'open') {
+              const reopenStatus = this.provider.conversationPending ? 'pending' : 'open';
+
+              this.logger.verbose(
+                `Reopening conversation ${inboxConversation.id} with status: ${reopenStatus}`,
+              );
+
               await client.conversations.toggleStatus({
                 accountId: this.provider.accountId,
                 conversationId: inboxConversation.id,
                 data: {
-                  status: 'pending',
+                  status: reopenStatus,
                 },
               });
+
+              inboxConversation.status = reopenStatus;
             }
           } else {
             inboxConversation = contactConversations.payload.find(
@@ -1252,7 +1257,7 @@ export class ChatwootService {
         const response = await axios.get(media, {
           responseType: 'arraybuffer',
         });
-        mimeType = String(response.headers['content-type']);
+        mimeType = response.headers['content-type'] as string;
       }
 
       let type = 'document';
@@ -1859,6 +1864,18 @@ export class ChatwootService {
         msg?.message?.viewOnceMessageV2?.message?.imageMessage?.url ||
         msg?.message?.viewOnceMessageV2?.message?.videoMessage?.url ||
         msg?.message?.viewOnceMessageV2?.message?.audioMessage?.url,
+      templateMessage:
+        msg?.templateMessage?.interactiveMessageTemplate?.body?.text ??
+        msg?.templateMessage?.hydratedTemplate?.hydratedContentText,
+      buttonsMessage: msg?.buttonsMessage?.contentText,
+      interactiveMessage: msg?.interactiveMessage?.body?.text,
+      // AlbumMessage carries no text (WAProto: only expectedImageCount/expectedVideoCount) —
+      // the photos/videos arrive as separate associatedChildMessage-wrapped messages.
+      albumMessage: msg?.albumMessage
+        ? `[álbum: ${msg.albumMessage.expectedImageCount ?? 0} foto(s), ${msg.albumMessage.expectedVideoCount ?? 0} vídeo(s)]`
+        : undefined,
+      pollCreationMessage: msg?.pollCreationMessage?.name,
+      groupInviteMessage: msg?.groupInviteMessage?.caption || msg?.groupInviteMessage?.groupName,
     };
 
     return types;
@@ -2105,6 +2122,12 @@ export class ChatwootService {
   }
 
   public getConversationMessage(msg: any) {
+    // associatedChildMessage (WAProto: FutureProofMessage) just wraps a real embedded
+    // message (e.g. an album's individual photo/video) — unwrap and extract from that.
+    if (msg?.associatedChildMessage?.message) {
+      return this.getConversationMessage(msg.associatedChildMessage.message);
+    }
+
     const types = this.getTypeMessage(msg);
 
     const messageContent = this.getMessageContent(types);
@@ -2193,8 +2216,22 @@ export class ChatwootService {
           };
         }
 
+        // WhatsApp-internal placeholder (e.g. device-linking mask) — never real user content.
+        if (body.message?.placeholderMessage) {
+          this.logger.verbose('Ignoring internal WhatsApp placeholderMessage (not a user message)');
+          return;
+        }
+
+        // Encrypted edit/event payload targeting an existing message (WAProto SecretEncryptedMessage:
+        // EVENT_EDIT/MESSAGE_EDIT) — not new displayable content. Decrypting and applying it as an
+        // edit isn't implemented; skip explicitly so it isn't logged as a dropped/lost message.
+        if (body.message?.secretEncryptedMessage) {
+          this.logger.verbose('Ignoring secretEncryptedMessage (message edit/event payload, not new content)');
+          return;
+        }
+
         const originalMessage = await this.getConversationMessage(body.message);
-        const bodyMessage = originalMessage
+        let bodyMessage = originalMessage
           ? originalMessage
               .replaceAll(/\*((?!\s)([^\n*]+?)(?<!\s))\*/g, '**$1**')
               .replaceAll(/_((?!\s)([^\n_]+?)(?<!\s))_/g, '*$1*')
@@ -2230,8 +2267,20 @@ export class ChatwootService {
         const isInteractiveButtonMessage = this.isInteractiveButtonMessage(body.messageType, body.message);
 
         if (!bodyMessage && !isMedia && !reactionMessage && !isInteractiveButtonMessage) {
-          this.logger.warn('no body message found');
-          return;
+          // Degrade gracefully instead of silently dropping the conversation: any message type
+          // with no dedicated extractor above still gets a placeholder body, and the actual type
+          // is logged so it's discoverable instead of only visible by reconciling two databases.
+          const detectedType = Object.keys(body.message ?? {}).find((key) => body.message[key] !== undefined);
+
+          if (!detectedType) {
+            this.logger.warn('no body message found (empty message payload)');
+            return;
+          }
+
+          this.logger.warn(
+            `no content extractor for message type "${detectedType}" — creating conversation with a placeholder body instead of dropping it`,
+          );
+          bodyMessage = `[mensagem não suportada: ${detectedType}]`;
         }
 
         const getConversation = await this.createConversation(instance, body);
@@ -2402,7 +2451,7 @@ export class ChatwootService {
         if (isAdsMessage) {
           const imgBuffer = await axios.get(adsMessage.thumbnailUrl, { responseType: 'arraybuffer' });
 
-          const extension = mimeTypes.extension(String(imgBuffer.headers['content-type']));
+          const extension = mimeTypes.extension(imgBuffer.headers['content-type'] as string);
           const mimeType = extension && mimeTypes.lookup(extension);
 
           if (!mimeType) {
