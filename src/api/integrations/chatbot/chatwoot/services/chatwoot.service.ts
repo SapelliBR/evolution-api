@@ -471,19 +471,7 @@ export class ChatwootService {
         ],
       });
 
-      // TEMPORARY DIAGNOSTIC: log response shape only, never contact data.
-      const responseType = Array.isArray(filtered) ? 'array' : filtered === null ? 'null' : typeof filtered;
-      const responseKeys =
-        filtered && typeof filtered === 'object' ? Object.keys(filtered as unknown as Record<string, unknown>) : [];
-      const payloadType =
-        filtered && typeof filtered === 'object' ? typeof (filtered as any).payload : 'not-applicable';
-      const payloadIsArray =
-        filtered && typeof filtered === 'object' ? Array.isArray((filtered as any).payload) : false;
-
-      this.logger.warn(
-        `[Chatwoot filter diagnostic] type=${responseType} keys=${responseKeys.join(',')} payloadType=${payloadType} payloadIsArray=${payloadIsArray}`,
-      );
-
+      // The Chatwoot API returns { meta, payload: [...] }; older clients may return a bare array.
       const exactMatch = (
         Array.isArray(filtered)
           ? filtered
