@@ -1786,14 +1786,13 @@ export class BaileysStartupService extends ChannelStartupService {
           }
         }
 
-        if (status[update.status] === 'DELIVERY_ACK' && key.fromMe && !isJidGroup(key.remoteJid)) {
-          if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
-            this.chatwootService.eventWhatsapp(
-              'messages.delivered',
-              { instanceName: this.instance.name, instanceId: this.instanceId },
-              { key: key },
-            );
-          }
+        // The delivery status of each message sent, not only the conversation read above, reaches Chatwoot too.
+        if (key.fromMe && this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
+          this.chatwootService.updateMessageStatus(
+            { instanceName: this.instance.name, instanceId: this.instanceId },
+            key.id,
+            status[update.status],
+          );
         }
 
         if (key.remoteJid !== 'status@broadcast' && key.id !== undefined) {
