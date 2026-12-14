@@ -315,7 +315,7 @@ class ChatwootImport {
               const bindmessageTimestamp = `$${bindInsertMsg.length}`;
 
               sqlInsertMsg += `(${bindContent}, ${bindContent}, $1, $2, ${bindConversationId}, ${bindMessageType}, FALSE, 0,
-                  ${bindSenderType},${bindSenderId},${bindSourceId}, to_timestamp(${bindmessageTimestamp}), to_timestamp(${bindmessageTimestamp})),`;
+                  ${bindSenderType},${bindSenderId},${bindSourceId}, (to_timestamp(${bindmessageTimestamp}) AT TIME ZONE 'UTC'), (to_timestamp(${bindmessageTimestamp}) AT TIME ZONE 'UTC')),`;
             });
           });
           if (bindInsertMsg.length > 2) {
@@ -511,7 +511,9 @@ class ChatwootImport {
       videoMessage: msg.message.videoMessage,
       audioMessage: msg.message.audioMessage,
       stickerMessage: msg.message.stickerMessage,
-      templateMessage: msg.message.templateMessage?.hydratedTemplate?.hydratedContentText,
+      templateMessage:
+        msg.message.templateMessage?.interactiveMessageTemplate?.body?.text ??
+        msg.message.templateMessage?.hydratedTemplate?.hydratedContentText,
     };
 
     const typeKey = Object.keys(types).find((key) => types[key] !== undefined && types[key] !== null);
@@ -531,10 +533,17 @@ class ChatwootImport {
       }
 
       case 'templateMessage': {
-        const template = msg.message.templateMessage?.hydratedTemplate;
+        const template = msg.message.templateMessage;
+
+        if (template?.interactiveMessageTemplate?.body?.text) {
+          return template.interactiveMessageTemplate.body.text;
+        }
+
+        const hydratedTemplate = template?.hydratedTemplate;
+
         return (
-          (template?.hydratedTitleText ? `*${template.hydratedTitleText}*\n` : '') +
-          (template?.hydratedContentText || '')
+          (hydratedTemplate?.hydratedTitleText ? `*${hydratedTemplate.hydratedTitleText}*\n` : '') +
+          (hydratedTemplate?.hydratedContentText || '')
         );
       }
 
@@ -570,7 +579,7 @@ class ChatwootImport {
   public updateMessageSourceID(messageId: string | number, sourceId: string) {
     const pgClient = postgresClient.getChatwootConnection();
 
-    const sql = `UPDATE messages SET source_id = $1, status = 0, created_at = NOW(), updated_at = NOW() WHERE id = $2;`;
+    const sql = `UPDATE messages SET source_id = $1, status = 0 WHERE id = $2;`;
 
     return pgClient.query(sql, [`WAID:${sourceId}`, messageId]);
   }
