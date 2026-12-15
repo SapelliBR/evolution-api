@@ -444,7 +444,8 @@ export class InstanceController {
 
     // Idempotente: se já está desconectada, retorna sucesso silenciosamente.
     // Evita falhar o fluxo de delete do painel, que sempre chama logout antes do delete.
-    if (instance.state === 'close') {
+    // Com reconexão agendada a sessão ainda existe, então o logout precisa seguir.
+    if (instance.state === 'close' && !this.waMonitor.waInstances[instanceName]?.isReconnectPending) {
       return { status: 'SUCCESS', error: false, response: { message: 'Instance was already disconnected' } };
     }
 
@@ -463,7 +464,7 @@ export class InstanceController {
       const waInstances = this.waMonitor.waInstances[instanceName];
       if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED) waInstances?.clearCacheChatwoot();
 
-      if (instance.state === 'connecting' || instance.state === 'open') {
+      if (waInstances?.isReconnectPending || instance.state === 'connecting' || instance.state === 'open') {
         try {
           await this.logout({ instanceName });
         } catch (error) {

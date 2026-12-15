@@ -87,6 +87,7 @@ import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
+import { getReconnectDelay, shouldReconnect } from '@utils/reconnectPolicy';
 import { status } from '@utils/renderStatus';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
@@ -264,6 +265,8 @@ export class BaileysStartupService extends ChannelStartupService {
   private isDeleting = false; // Flag to prevent reconnection during deletion
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
+  private reconnectTimer?: NodeJS.Timeout;
+  private reconnectAttempts = 0;
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -283,7 +286,37 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.stateConnection;
   }
 
+  public get isReconnectPending() {
+    return !!this.reconnectTimer;
+  }
+
+  public cancelReconnect() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+  }
+
+  private scheduleReconnect() {
+    this.cancelReconnect();
+
+    const delayMs = getReconnectDelay(this.reconnectAttempts++);
+    this.logger.info(`Reconnecting in ${delayMs / 1000} seconds (attempt ${this.reconnectAttempts})...`);
+
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = undefined;
+      if (this.isDeleting || this.endSession) return;
+
+      try {
+        await this.connectToWhatsapp(this.phoneNumber);
+      } catch {
+        // Already logged by connectToWhatsapp; without a socket no 'close' event would trigger the next attempt
+        this.scheduleReconnect();
+      }
+    }, delayMs);
+  }
+
   public async logoutInstance() {
+    this.cancelReconnect();
+
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
@@ -493,36 +526,31 @@ export class BaileysStartupService extends ChannelStartupService {
       }
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      // 408 = request timeout — added per #2501 to avoid reconnect loops on
-      // transient network drops where the server returned a 408 in the close.
-      const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406, 408];
+      // creds.account only exists after a successful pairing (QR or pairing code)
+      const isPaired = !!this.instance.authState?.state?.creds?.account;
+      const willReconnect = shouldReconnect(statusCode, isPaired);
 
       // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
       // This prevents infinite loop that blocks QR code generation
       const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
 
-      if (isInitialConnection) {
+      // A paired session whose first connection fails (e.g. no network at boot) must still retry
+      if (isInitialConnection && !(isPaired && willReconnect)) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
         return;
       }
 
-      const shouldReconnect = !codesToNotReconnect.includes(statusCode);
-
       this.logger.info({
         message: 'Connection closed, evaluating reconnection',
         statusCode,
-        shouldReconnect,
+        shouldReconnect: willReconnect,
         instanceName: this.instance.name,
       });
 
-      if (shouldReconnect) {
-        // Add 3 second delay before reconnection to prevent rapid reconnection loops
-        this.logger.info('Reconnecting in 3 seconds...');
-        setTimeout(async () => {
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, 3000);
+      if (willReconnect) {
+        this.scheduleReconnect();
       } else {
-        this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
+        this.logger.info(`Skipping reconnection for status code ${statusCode}`);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
           instance: this.instance.name,
           status: 'closed',
@@ -558,6 +586,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'open') {
+      this.reconnectAttempts = 0;
       if (!this.client?.user?.id) {
         this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
         return;
@@ -686,6 +715,9 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async createClient(number?: string): Promise<WASocket> {
+    // A manual connect replaces the scheduled one, otherwise two sockets would compete for the session
+    this.cancelReconnect();
+
     this.instance.authState = await this.defineAuthState();
 
     if (number) {
